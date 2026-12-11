@@ -332,6 +332,53 @@ def test_parse_weekday_and_period_pick_last_mention():
     assert parse_period("토요일 새벽") == "새벽"
 
 
+def test_landmarks_are_looked_up_not_replaced_by_the_default_location():
+    assert find_place("청옥산 전망대 12월 11일 밤부터 12일 날씨 어때").lookup == "청옥산"
+    p = find_place("평창 청옥산 전망대 오늘 밤 날씨")
+    assert p.lookup == "청옥산" and p.place.name == "평창"
+    assert find_place("설악산에서 보면?").lookup == "설악산" and find_place("육백마지기 오늘 밤").lookup == "육백마지기"
+    for text in ("부동산 시장 어때?", "산책 갈까", "기온이랑 흐린지 맑은지", "부산 날씨"):
+        assert not find_place(text).lookup
+
+
+def _geo_client(make_client):
+    from conftest import fake_geo
+    c = make_client()
+    c.app.state.svc.tools.get("geo.search").handler = fake_geo
+    return c
+
+
+def test_ambiguous_landmark_asks_then_uses_the_chosen_place(make_client, weather):
+    c = _geo_client(make_client)
+    conv, tr = ask(c, "청옥산 전망대 내일 밤 날씨 어때?")
+    assert weather.requests == []  # 세 곳이라 조회하지 않고 되묻는다(기본 위치로 넘어가지 않음)
+    slots = tr["routing"]["merged_state"]["slots"]
+    assert slots["location_candidates"] == ["삼척시 청옥산", "봉화군 청옥산", "평창군 청옥산"] and "location" not in slots
+    assert "장소가 모호함" in tool(tr, "weather.forecast")["reason"]
+    _, tr = ask(c, "평창 거", conv)
+    slots = tr["routing"]["merged_state"]["slots"]
+    assert slots["location"] == "평창군 청옥산" and slots["location_precision"] == "landmark"
+    assert slots["target_date"] == (TODAY + timedelta(days=1)).isoformat() and slots["time_period"] == "밤"
+    req = weather.requests[-1]
+    assert float(req["latitude"]) == pytest.approx(37.41025) and float(req["elevation"]) == 1256.0  # 산 정상 고도로 기온 보정
+    assert "37.41" not in str(tr)  # 좌표는 추적 정보에 남기지 않는다
+
+
+def test_region_plus_landmark_resolves_directly(make_client, weather):
+    c = _geo_client(make_client)
+    _, tr = ask(c, "평창 청옥산 내일 밤 날씨 어때?")
+    assert tr["routing"]["merged_state"]["slots"]["location"] == "평창군 청옥산"
+    assert float(weather.requests[-1]["longitude"]) == pytest.approx(128.50813)
+
+
+def test_unknown_landmark_asks_instead_of_using_the_default(make_client, weather):
+    c = _geo_client(make_client)
+    _, tr = ask(c, "안반데기 내일 밤 날씨 어때?")
+    slots = tr["routing"]["merged_state"]["slots"]
+    assert slots["location_unresolved"] == "안반데기" and "location" not in slots
+    assert weather.requests == []
+
+
 def test_find_place_rightmost_and_precision():
     assert find_place("서울 말고 강릉에서").place.name == "강릉"
     assert find_place("강원도").place.precision == "province"

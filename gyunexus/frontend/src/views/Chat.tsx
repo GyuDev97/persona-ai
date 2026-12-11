@@ -1,9 +1,9 @@
 import { useEffect, useRef, useState } from "react";
-import { api, useApi, type AutonomyConfig, type ChatTrace, type Conversation, type ExecMode, type Message, type WorkflowDetailT } from "../api";
+import { api, useApi, type AutonomyConfig, type ChatTrace, type Conversation, type ExecMode, type Message, type WorkerDetailT, type WorkflowDetailT } from "../api";
 import type { Nav } from "../App";
 import { MODE_DESC, ModeSelect } from "../components/autonomy";
 import { DeleteConfirmDialog } from "../components/crud/DeleteConfirmDialog";
-import { EmptyState, fmtAgo, Icon, PageHeader, StatusBadge } from "../components/ui";
+import { EmptyState, fmtAgo, Icon, PageHeader, StatusBadge, toDate } from "../components/ui";
 
 /** 대화 속 워크플로 메시지에 붙는 실시간 상태 줄(서버 값 그대로). 누르면 워크플로 화면으로 이동한다. */
 function WorkflowChip({ id, version, nav }: { id: number; version: number; nav: Nav }) {
@@ -16,6 +16,42 @@ function WorkflowChip({ id, version, nav }: { id: number; version: number; nav: 
       <StatusBadge status={w.status} />
       <span className="small muted">{w.counts.completed ?? 0}/{w.steps.length}단계{cur ? ` · 현재 ${cur.worker}` : ""}{w.autonomy.attention.length ? " · 확인 필요" : ""}</span>
       <button className="link" onClick={() => nav.go("workflows")}>워크플로 #{id} 보기</button>
+    </div>
+  );
+}
+
+/** 대화로 등록한 업무 카드: 현재 상태(서버 값)와 일시정지·재개·등록 취소. 실행 이력이 생긴 업무는 취소 대신 일시정지만 된다. */
+function TaskCard({ workerId, taskId, createdWorker, version, nav }: { workerId: number; taskId: number; createdWorker: boolean; version: number; nav: Nav }) {
+  const q = useApi<WorkerDetailT>(`/workers/${workerId}`, version);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState<string | null>(null);
+  const task = q.data?.tasks.find((t) => t.id === taskId);
+  const act = async (path: string, method = "POST") => {
+    setBusy(true);
+    setErr(null);
+    try {
+      await api(path, { method });
+      q.reload();
+    } catch (e) {
+      setErr((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  if (q.error || (q.data && !task)) return <div className="links"><span className="small muted">등록이 취소된 업무입니다</span></div>;
+  if (!task) return null;
+  return (
+    <div className="links" style={{ alignItems: "center", flexWrap: "wrap" }}>
+      <StatusBadge status={task.status === "paused" ? "paused" : "active"} />
+      {task.next_run_at && task.status === "active" && <span className="small muted">다음 실행 {toDate(task.next_run_at).toLocaleString("ko-KR", { hour12: false, month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })}</span>}
+      <button className="link" onClick={() => nav.go("workers")}>직원 화면에서 보기·수정</button>
+      {task.status === "active"
+        ? <button className="link" disabled={busy} onClick={() => act(`/workers/tasks/${taskId}/pause`)}>일시정지</button>
+        : <button className="link" disabled={busy} onClick={() => act(`/workers/tasks/${taskId}/resume`)}>재개</button>}
+      <button className="link" disabled={busy} onClick={() => act(`/workers/tasks/${taskId}?remove_empty_worker=${createdWorker}`, "DELETE")}>
+        등록 취소{createdWorker ? "(새 직원 포함)" : ""}
+      </button>
+      {err && <span className="small bad-text">{err}</span>}
     </div>
   );
 }
@@ -124,7 +160,7 @@ export default function Chat({ version, nav, llmConfigured }: { version: number;
             <b className="grow" style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>{current?.title ?? "새 대화"}</b>
           </div>
           <div className="messages">
-            {!convId && pendingText === null && <EmptyState title="GYUVIS에게 말을 걸어보세요" desc="날씨·천문 조회, 기억 활용, 직원 결과 확인 등을 물어볼 수 있습니다." />}
+            {!convId && pendingText === null && <EmptyState title="GYUVIS에게 말을 걸어보세요" desc="날씨·천문 조회, 팀(AI 직원) 현황 확인, 업무 지시(예: 매일 아침 8시에 AI 뉴스 정리해서 보고하라고 시켜줘)도 대화로 할 수 있습니다." />}
             {msgs.data?.map((m) => (
               <div key={m.id} className={`msg-row ${m.role}`}>
               {m.role !== "user" && <span className={`av ${isWork(m) ? "work" : m.proactive ? "sug" : ""}`} aria-hidden="true">{isWork(m) ? "AI" : "G"}</span>}
@@ -132,7 +168,10 @@ export default function Chat({ version, nav, llmConfigured }: { version: number;
                 {m.proactive && (
                   <div className="tag">{isWork(m) ? "AI 직원" : "✦"} {PRO_LABEL[m.meta.kind ?? ""] ?? "GYUVIS가 먼저 말을 걸었어요"}</div>
                 )}
-                <div style={{ whiteSpace: m.meta.kind === "workflow" ? "pre-wrap" : undefined }}>{m.content}</div>
+                <div style={{ whiteSpace: m.meta.kind === "workflow" || m.meta.kind === "task_registered" ? "pre-wrap" : undefined }}>{m.content}</div>
+                {m.meta.kind === "task_registered" && m.meta.worker_id && m.meta.task_id && (
+                  <TaskCard workerId={m.meta.worker_id} taskId={m.meta.task_id} createdWorker={!!m.meta.created_worker} version={version} nav={nav} />
+                )}
                 {m.meta.kind === "workflow" && m.meta.workflow_id && <WorkflowChip id={m.meta.workflow_id} version={version} nav={nav} />}
                 {m.proactive && (m.meta.debate_id || m.meta.run_id || m.meta.suggestion_id) && (
                   <div className="links">

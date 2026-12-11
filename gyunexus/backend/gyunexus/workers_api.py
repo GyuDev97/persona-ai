@@ -127,6 +127,12 @@ async def update_task(task_id: int, request: Request, body: dict = Body(...)):
     return row_dict(_call(svc(request).update_task, task_id, body))
 
 
+@router.delete("/tasks/{task_id}")
+async def delete_task(task_id: int, request: Request, remove_empty_worker: bool = False):
+    """실행 이력이 없는 업무 삭제(대화로 등록한 업무의 등록 취소). 이력이 있으면 409(일시정지를 쓴다)."""
+    return _call(svc(request).delete_task, task_id, remove_empty_worker)
+
+
 @router.post("/tasks/{task_id}/pause")
 async def pause_task(task_id: int, request: Request):
     return row_dict(_call(svc(request).set_task_status, task_id, "paused"))

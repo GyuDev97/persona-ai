@@ -37,7 +37,8 @@ class Place:
     name: str
     lat: float
     lon: float
-    precision: str  # city | province | coordinates | configured
+    precision: str  # city | province | coordinates | configured | landmark(지명 검색)
+    elevation: float | None = None  # 지명 검색으로 찾은 지점의 고도(m). 예보 기온 보정에 쓴다
 
 
 def _build_places() -> dict[str, Place]:
@@ -103,6 +104,13 @@ _ALIASES = sorted(set(PLACES) | set(AMBIGUOUS), key=len, reverse=True)
 NON_PLACE = {"오늘", "내일", "모레", "지금", "새벽", "아침", "저녁", "오후", "오전", "여기", "거기", "집", "베란다", "옥상", "하늘", "밤", "낮"}
 UNRESOLVED_PLACE = re.compile(r"([가-힣]{2,7})\s?(?:에서|에선|기준으로|기준|쪽에서|근처에서|근처)")
 COORDS = re.compile(r"(\d{2}\.\d+)\s*[, ]\s*(\d{3}\.\d+)")
+# 사전에 없는 산·전망대·천문대 같은 지명. 지명 검색(geo.search)으로 좌표를 찾고, 못 찾거나 여러 곳이면 되묻는다(기본 위치로 넘어가지 않는다)
+LANDMARK = re.compile(
+    r"([가-힣]{2,8}(?:산|봉|오름|령|천문대|전망대|마지기|데기|해수욕장|해변|호수|저수지|휴양림|목장|고개|계곡))"
+    r"(?![가-힣])|([가-힣]{2,8}(?:산|봉))(?=에서|에선|에|은|는|이|가|을|를|의|도|쪽|근처|정상|전망대|천문대|까지|으로|로|날씨)"
+)
+NON_LANDMARK = {"부동산", "농수산", "농산", "수산", "문화유산", "세계유산", "대량생산", "가상자산", "금융자산", "부산"}
+FACILITY_SUFFIX = re.compile(r"\s*(전망대|천문대|휴양림|해수욕장|정상)$")
 
 
 @dataclass
@@ -110,10 +118,28 @@ class PlaceSignal:
     place: Place | None = None
     ambiguous: list[str] | None = None
     unresolved: str | None = None
+    lookup: str | None = None  # 지명 검색이 필요한 이름. place 가 함께 있으면 그 지역 안에서 찾는다(예: "평창 청옥산")
+    options: list[dict] | None = None  # 지명 검색 후보(되물은 뒤 사용자가 고르면 그 좌표를 쓴다)
 
     @property
     def any(self) -> bool:
-        return bool(self.place or self.ambiguous or self.unresolved)
+        return bool(self.place or self.ambiguous or self.unresolved or self.lookup)
+
+
+def _stem(admin: str | None) -> str | None:
+    """'평창군' -> '평창', '강원도' -> '강원' (사용자가 후보를 고를 때 쓰는 짧은 이름)."""
+    if not admin:
+        return None
+    s = re.sub(r"(특별자치도|특별자치시|광역시|특별시|시|군|구|도)$", "", admin)
+    return s if len(s) >= 2 else admin
+
+
+def find_landmark(text: str) -> str | None:
+    for m in LANDMARK.finditer(text):
+        tok = m.group(1) or m.group(2)
+        if tok not in NON_LANDMARK and tok not in PLACES:
+            return tok
+    return None
 
 
 def find_place(text: str) -> PlaceSignal:
@@ -121,6 +147,7 @@ def find_place(text: str) -> PlaceSignal:
     m = COORDS.search(text)
     if m:
         return PlaceSignal(place=Place("지정 좌표", float(m.group(1)), float(m.group(2)), "coordinates"))
+    landmark = find_landmark(text)
     spans: list[tuple[int, int, str]] = []
     for alias in _ALIASES:
         for hit in re.finditer(re.escape(alias), text):
@@ -128,9 +155,13 @@ def find_place(text: str) -> PlaceSignal:
                 spans.append((hit.start(), hit.end(), alias))
     if spans:
         alias = max(spans)[2]
+        if landmark:  # "평창 청옥산": 청옥산을 평창 안에서 찾는다(못 찾으면 평창 기준)
+            return PlaceSignal(place=PLACES.get(alias), lookup=landmark)
         if alias in AMBIGUOUS:
             return PlaceSignal(ambiguous=AMBIGUOUS[alias])
         return PlaceSignal(place=PLACES[alias])
+    if landmark:
+        return PlaceSignal(lookup=landmark)
     for tok in UNRESOLVED_PLACE.findall(text):
         if tok not in NON_PLACE and not re.search(r"요일$|^\d", tok):
             return PlaceSignal(unresolved=tok)
@@ -218,7 +249,8 @@ def parse_period(text: str) -> str | None:
 SLOT_GROUPS = {
     "target_date": ("target_date", "date_issue"),
     "time_period": ("time_period",),
-    "location": ("location", "location_precision", "latitude", "longitude", "location_candidates", "location_unresolved"),
+    "location": ("location", "location_precision", "latitude", "longitude", "elevation", "location_candidates", "location_unresolved",
+                 "location_options"),
 }
 # 주제마다 사용하는 조건만 선언한다. 선언하지 않은 조건은 상태에 저장되지 않는다(예: 뉴스에는 장소가 없다).
 TOPICS: dict[str, dict] = {
@@ -254,9 +286,9 @@ def is_followup_marker(text: str) -> bool:
 # 상태
 # ---------------------------------------------------------------------------
 
-CARRY_KEYS = ("target_date", "time_period", "location", "location_precision", "latitude", "longitude",
-              "location_candidates", "location_unresolved", "date_issue")
-PRIVATE_KEYS = ("latitude", "longitude")  # 추적 정보/로그에는 좌표를 남기지 않는다
+CARRY_KEYS = ("target_date", "time_period", "location", "location_precision", "latitude", "longitude", "elevation",
+              "location_candidates", "location_unresolved", "location_options", "date_issue")
+PRIVATE_KEYS = ("latitude", "longitude", "location_options")  # 추적 정보/로그에는 좌표를 남기지 않는다
 
 
 @dataclass
@@ -313,7 +345,8 @@ def describe_conditions(state: ConversationState) -> str:
     if s.get("time_period"):
         parts.append(f"시간대: {s['time_period']}")
     if s.get("location"):
-        extra = {"province": "광역 단위, 대표 지점 기준", "coordinates": "사용자 지정 좌표", "configured": "설정된 기본 위치"}.get(
+        extra = {"province": "광역 단위, 대표 지점 기준", "coordinates": "사용자 지정 좌표", "configured": "설정된 기본 위치",
+                 "landmark": "지명 검색 좌표" + (f", 고도 {s['elevation']:.0f}m" if s.get("elevation") is not None else "")}.get(
             s.get("location_precision") or "", ""
         )
         parts.append(f"장소: {s['location']}" + (f" ({extra})" if extra else ""))
@@ -345,15 +378,18 @@ def merge_state(prior: ConversationState | None, topic: str, d: DateSignal, peri
     if period:
         slots["time_period"] = period
     if pl.place:
-        slots.update(location=pl.place.name, location_precision=pl.place.precision, latitude=pl.place.lat, longitude=pl.place.lon)
-        slots.pop("location_candidates", None)
-        slots.pop("location_unresolved", None)
+        slots.update(location=pl.place.name, location_precision=pl.place.precision, latitude=pl.place.lat, longitude=pl.place.lon,
+                     elevation=pl.place.elevation)
+        for k in ("location_candidates", "location_unresolved", "location_options"):
+            slots.pop(k, None)
     elif pl.ambiguous or pl.unresolved:
-        slots.update(location=None, location_precision=None, latitude=None, longitude=None)
-        slots.pop("location_candidates", None)
-        slots.pop("location_unresolved", None)
+        slots.update(location=None, location_precision=None, latitude=None, longitude=None, elevation=None)
+        for k in ("location_candidates", "location_unresolved", "location_options"):
+            slots.pop(k, None)
         if pl.ambiguous:
             slots["location_candidates"] = pl.ambiguous
+            if pl.options:
+                slots["location_options"] = pl.options
         else:
             slots["location_unresolved"] = pl.unresolved
 
@@ -446,6 +482,8 @@ def plan_forecast_topic(state: ConversationState, today: date, settings: Setting
         else:
             args = {"date": target.isoformat(), "period": period, "latitude": s.get("latitude"),
                     "longitude": s.get("longitude"), "location_name": s.get("location")}
+            if s.get("elevation") is not None:
+                args["elevation"] = s["elevation"]
             _plan_location(s, plan, args, f"{s.get('location') or '장소 미정'} {target} {period or '종일'} 예보 - 조건이 바뀌었으므로 항상 재조회")
     if with_moon:
         plan.unavailable.append("그 외 조회 불가 데이터: " + ", ".join(NOT_COVERED_SKY))
@@ -483,6 +521,61 @@ class ConversationRouter:
     def __init__(self, db: Database, llm: LLMGateway, settings: Settings, activity: Activity):
         self.db, self.llm, self.settings, self.activity = db, llm, settings, activity
         self.tz = ZoneInfo(settings.timezone)
+        self.tools = None  # ToolRegistry. 사전에 없는 지명을 geo.search 로 찾는다(main.py 가 연결)
+
+    async def _resolve_landmark(self, pl: PlaceSignal) -> PlaceSignal:
+        """지명 검색으로 좌표를 찾는다. 한 곳이면 그 좌표, 여러 곳이면 되묻기, 못 찾으면 인식 실패(기본 위치로 넘어가지 않는다)."""
+        if not pl.lookup:
+            return pl
+        region = pl.place
+        fallback = PlaceSignal(place=region) if region else PlaceSignal(unresolved=pl.lookup)
+        if self.tools is None or self.tools.get("geo.search") is None:
+            return fallback
+        names = [pl.lookup]
+        base = FACILITY_SUFFIX.sub("", pl.lookup)
+        if base != pl.lookup and len(base) >= 2:
+            names.append(base)  # "청옥산전망대" -> "청옥산"
+        results: list[dict] = []
+        for name in names:
+            try:
+                results = (await self.tools.execute("geo.search", {"name": name}))["results"]
+            except Exception as e:  # 검색 실패는 대화를 막지 않는다
+                self.activity.record("gyuvis", "geo.failed", level="warn", query=name, error=str(e))
+                return fallback
+            exact = [r for r in results if r.get("name") == name]
+            results = exact or results
+            if results:
+                break
+        if region:  # 함께 말한 지역 안의 후보만
+            key = region.name.removesuffix("도") if region.precision == "province" else region.name.split()[-1]
+            results = [r for r in results if key in (r.get("admin2") or "") or key in (r.get("admin1") or "")]
+        seen, opts = set(), []
+        for r in results:
+            label = f"{r.get('admin2') or r.get('admin1') or ''} {r['name']}".strip()
+            if label not in seen:
+                seen.add(label)
+                opts.append({"label": label, "lat": r["latitude"], "lon": r["longitude"], "elevation": r.get("elevation"),
+                             "keys": [k for k in (_stem(r.get("admin2")), _stem(r.get("admin1"))) if k]})
+        if not opts:
+            return fallback
+        if len(opts) == 1:
+            o = opts[0]
+            return PlaceSignal(place=Place(o["label"], o["lat"], o["lon"], "landmark", o["elevation"]))
+        return PlaceSignal(ambiguous=[o["label"] for o in opts[:5]], options=opts[:5])
+
+    @staticmethod
+    def _pick_option(text: str, prior: ConversationState | None) -> PlaceSignal | None:
+        """되물었던 지명 후보 중 사용자가 고른 것("평창 거", "두 번째")."""
+        opts = (prior.slots.get("location_options") if prior else None) or []
+        hits = [o for o in opts if o["label"] in text or any(k in text for k in o.get("keys", []))]
+        if len(hits) != 1:
+            m = re.search(r"([1-5])\s*번|(첫|두|세|네|다섯)\s*번째", text)
+            idx = (int(m.group(1)) if m.group(1) else "첫두세네다".index(m.group(2)[0]) + 1) - 1 if m else None
+            hits = [opts[idx]] if idx is not None and idx < len(opts) else []
+        if len(hits) != 1:
+            return None
+        o = hits[0]
+        return PlaceSignal(place=Place(o["label"], o["lat"], o["lon"], "landmark", o.get("elevation")))
 
     # --- 영속화 ---
 
@@ -526,9 +619,12 @@ class ConversationRouter:
         today = datetime.now(self.tz).date()
         prior_public = prior.public() if prior else None
         d, period, pl = parse_date(text, today), parse_period(text), find_place(text)
-        asks = bool(ASKING.search(text)) or is_followup_marker(text)  # 조건을 바꿔 다시 묻는 말투인가
+        picked = None if pl.lookup else self._pick_option(text, prior)  # 되물었던 후보 중 하나를 고른 답("평창 거")
+        if picked:
+            pl = picked
+        asks = bool(ASKING.search(text)) or is_followup_marker(text) or bool(picked)  # 조건을 바꿔 다시 묻는 말투인가
         # 장소 후보 중 인식 실패(unresolved)는 오탐이 많아 질문 형태일 때만 단서로 인정한다
-        has_cue = d.mentioned or bool(period) or bool(pl.place or pl.ambiguous) or bool(pl.unresolved and asks)
+        has_cue = d.mentioned or bool(period) or bool(pl.place or pl.ambiguous or pl.lookup) or bool(pl.unresolved and asks)
         topic_kw = detect_topic(text)
         interpreted_by = "rules"
 
@@ -552,11 +648,16 @@ class ConversationRouter:
                 pass
             period = r.get("time_period") if r.get("time_period") in VALID_PERIODS else period
             if r.get("location"):
-                pl = find_place(str(r["location"])) if find_place(str(r["location"])).any else PlaceSignal(unresolved=str(r["location"])[:20])
+                loc = str(r["location"])[:20]
+                pl = find_place(loc) if find_place(loc).any else PlaceSignal(lookup=loc)
             reason = "규칙으로 판단하기 어려운 후속 발화 -> LLM이 의도·바뀐 조건을 해석"
         else:
             return Routing("chat", "rules", "활성 주제의 조건 변경이나 새 주제 키워드가 없어 일반 대화로 처리", prior_public)
 
+        if "location" in TOPICS[topic]["slots"]:
+            pl = await self._resolve_landmark(pl)
+        else:
+            pl = PlaceSignal(place=pl.place, ambiguous=pl.ambiguous, unresolved=pl.unresolved)
         state, changes = merge_state(prior, topic, d, period, pl, today, self.settings)
         plan = PLANNERS[topic](state, today, self.settings)
         state.missing_fields = plan.missing

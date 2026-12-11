@@ -20,6 +20,7 @@ from .conversation import ConversationEngine
 from .db import Database
 from .devtools import DevService
 from .events import EventBus
+from .intake import TaskIntake
 from .llm import BudgetExceeded, LLMError, LLMGateway, LLMNotConfigured, LLMProvider, build_gateway
 from .memory import MemoryManager
 from .policy import Policy
@@ -56,6 +57,7 @@ class Services:
     autonomy: AutonomyService
     dev: DevService
     background: set = field(default_factory=set)
+    intake: TaskIntake | None = None  # 대화로 하는 업무 지시(팀 현황 + 업무 등록)
 
 
 def build_services(
@@ -73,6 +75,7 @@ def build_services(
     context = ContextManager(db, settings)
     orchestrator = AgentOrchestrator(settings, db, llm, memory, policy, tools, bus, activity)
     router = ConversationRouter(db, llm, settings, activity)
+    router.tools = tools  # 사전에 없는 지명(산·전망대 등)은 geo.search 로 좌표를 찾는다
     conversation = ConversationEngine(
         db, llm, memory, context, policy, router, bus, activity, settings, on_new_memories=orchestrator.on_new_memories
     )
@@ -86,8 +89,11 @@ def build_services(
     autonomy = AutonomyService(settings, db, workflows, workers, policy, bus, activity)
     proactive.on_delivered = autonomy.on_proactive  # 능동 제안 전달을 상시 자율 운영의 트리거로 쓴다
     scheduler = Scheduler(settings, db, llm, orchestrator, proactive, activity, workers, workflows, autonomy)
+    intake = TaskIntake(settings, db, llm, workers, bus, activity)
+    conversation.team_context = intake.team_snapshot  # GYUVIS가 직원·업무 현황을 알고 대화한다
     return Services(
-        settings, db, bus, activity, llm, tools, policy, memory, context, conversation, orchestrator, proactive, scheduler, workers, workflows, autonomy, dev
+        settings, db, bus, activity, llm, tools, policy, memory, context, conversation, orchestrator, proactive, scheduler, workers, workflows, autonomy, dev,
+        intake=intake,
     )
 
 

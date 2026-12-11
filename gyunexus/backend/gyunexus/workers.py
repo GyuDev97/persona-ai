@@ -687,6 +687,34 @@ class WorkerService:
                 "has_history": bool(run_ids or steps),
             }
 
+    def delete_task(self, task_id: int, remove_empty_worker: bool = False) -> dict:
+        """실행 이력이 없는 업무를 삭제한다(대화로 등록한 업무의 '등록 취소'). 이력이 있으면 삭제하지 않고 일시정지를 권한다.
+
+        remove_empty_worker=True 이면 남은 업무·이력이 없는 직원도 함께 지운다(업무 등록 때 함께 만든 직원).
+        """
+        from sqlalchemy import func
+
+        from .models import WorkflowStep
+
+        t = self.get_task(task_id)
+        with self.db.session() as s:
+            runs = s.scalar(select(func.count()).select_from(WorkerRun).where(WorkerRun.task_id == task_id)) or 0
+            steps = s.scalar(select(func.count()).select_from(WorkflowStep).where(WorkflowStep.task_id == task_id)) or 0
+        if runs or steps:
+            raise WorkerError("conflict", f"실행 {runs}건·워크플로 단계 {steps}건의 이력이 있어 삭제할 수 없습니다. 대신 일시정지하세요")
+        with self.db.session() as s:
+            s.delete(s.get(WorkerTask, task_id))
+        self.activity.record("worker", "task.deleted", worker_id=t.worker_id, task_id=task_id)
+        removed_worker = False
+        if remove_empty_worker:
+            with self.db.session() as s:
+                left = s.scalar(select(func.count()).select_from(WorkerTask).where(WorkerTask.worker_id == t.worker_id)) or 0
+            if not left and not self.delete_impact(t.worker_id)["has_history"]:
+                self.delete_worker(t.worker_id)
+                removed_worker = True
+        self._emit("worker.updated", worker_id=t.worker_id)
+        return {"deleted": True, "task_id": task_id, "worker_removed": removed_worker}
+
     def delete_worker(self, worker_id: int, purge: bool = False) -> dict:
         """직원을 삭제한다. 이력(실행·결과물·승인·워크플로 단계)이 없으면 그냥 삭제, 있으면 purge=True 일 때만 이력까지 영구 삭제한다.
 
@@ -802,7 +830,10 @@ class WorkerService:
             slot = f"{t.id}:{t.next_run_at.isoformat()}"
             with self.db.session() as s:  # 시작 성공 여부와 관계없이 먼저 다음 슬롯으로 넘긴다(매 tick 재시도·몰아서 실행 방지)
                 row = s.get(WorkerTask, t.id)
-                row.next_run_at = now + timedelta(minutes=row.interval_minutes or self.settings.worker_min_interval_minutes)
+                step = timedelta(minutes=row.interval_minutes or self.settings.worker_min_interval_minutes)
+                # 원래 시각을 기준으로 다음 슬롯을 잡아 '매일 18:00'이 tick 간격만큼 조금씩 밀리지 않게 한다(놓친 슬롯은 몰아서 실행하지 않고 건너뜀)
+                missed = int((now - row.next_run_at) / step) + 1
+                row.next_run_at = row.next_run_at + step * missed
             try:
                 await self.start(t.id, "schedule", slot_key=slot)
             except WorkerError as e:

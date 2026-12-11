@@ -94,6 +94,10 @@ async def chat(body: ChatIn, request: Request):
             return await v.autonomy.chat_delegate(body.message, body.conversation_id, body.mode, body.budget_usd)
         if v.autonomy.is_status_query(body.message, body.conversation_id):  # 진행 상황은 DB 사실로만 답한다(LLM 호출 없음)
             return v.autonomy.chat_status(body.message, body.conversation_id)
+        if v.llm.configured and v.intake.wants(body.message):  # 업무 지시처럼 보이면 업무로 등록(아니면 일반 대화로 넘어간다)
+            out = await v.intake.handle(body.message, body.conversation_id)
+            if out is not None:
+                return out
         return await v.conversation.chat(body.message, body.conversation_id)
     except KeyError:
         raise HTTPException(404, "conversation not found")

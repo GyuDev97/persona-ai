@@ -90,6 +90,8 @@ class FakeProvider:
             out = {"speak": self.proactive_speak, "message": "오늘 밤 은하수 보러 가실래요?", "reason": "금요일 저녁"}
         elif purpose == "debate_delivery":
             out = "토론 결과를 알려드릴게요."
+        elif purpose == "task_intake":  # 업무 지시로 보이는 문장도 기본은 '등록 안 함' → 일반 대화로 이어진다
+            out = {"action": "none"}
         else:
             raise AssertionError(f"unexpected purpose {purpose}")
         text = out if isinstance(out, str) else json.dumps(out, ensure_ascii=False)
@@ -125,7 +127,25 @@ def client(settings, provider):
     app = create_app(settings, provider, run_scheduler=False)
     with TestClient(app) as c:
         c.app_state = app.state.svc
+        c.app_state.tools.get("geo.search").handler = fake_geo  # 지명 검색도 외부 호출 없이
         yield c
+
+
+GEO_WORLD = {  # Open-Meteo 지명 검색 응답을 흉내 낸 고정 데이터(실제 응답에서 발췌)
+    "청옥산": [("청옥산", "강원도", "삼척시", 37.43428, 128.97205, 1404.0), ("청옥산", "경상북도", "봉화군", 37.04346, 128.96222, 1276.0),
+              ("청옥산", "강원도", "평창군", 37.41025, 128.50813, 1256.0)],
+    "육백마지기": [("육백마지기", "강원도", "평창군", 37.4004, 128.5058, 983.0)],
+}
+
+
+async def fake_geo(args):
+    fake_geo.calls.append(args["name"])
+    rows = GEO_WORLD.get(args["name"], [])
+    return {"query": args["name"], "source": "test", "results": [
+        {"name": n, "admin1": a1, "admin2": a2, "kind": "MT", "latitude": lat, "longitude": lon, "elevation": el} for n, a1, a2, lat, lon, el in rows]}
+
+
+fake_geo.calls = []
 
 
 def patch_sky(client, cloud=10, precip=5, moon=10, fail=False, by_date=None):

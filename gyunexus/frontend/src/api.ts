@@ -89,7 +89,8 @@ export interface ChatTrace {
 }
 export interface Message {
   id: number; role: "user" | "assistant"; content: string; proactive: boolean;
-  meta: { kind?: string; reason?: string; debate_id?: number; run_id?: number; suggestion_id?: number; topic_key?: string; trace?: ChatTrace; workflow_id?: number; state?: string }; created_at: string; conversation_id?: number;
+  meta: { kind?: string; reason?: string; debate_id?: number; run_id?: number; suggestion_id?: number; topic_key?: string; trace?: ChatTrace; workflow_id?: number; state?: string;
+    worker_id?: number; task_id?: number; created_worker?: boolean }; created_at: string; conversation_id?: number;
 }
 export interface Memory {
   id: number; kind: string; content: string; importance: number; use_count: number; source: string;

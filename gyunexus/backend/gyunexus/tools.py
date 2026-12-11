@@ -185,16 +185,10 @@ def build_registry(settings: Settings, transport: httpx.AsyncBaseTransport | Non
                 f"date {target} outside supported range ({today} ~ +{settings.forecast_max_days}d)", kind="unsupported_date"
             )
         days_ahead = (target - today).days
-        data = await get_json(
-            "https://api.open-meteo.com/v1/forecast",
-            {
-                "latitude": lat,
-                "longitude": lon,
-                "hourly": hourly,
-                "timezone": "auto",
-                "forecast_days": min(16, days_ahead + 2),
-            },
-        )
+        params = {"latitude": lat, "longitude": lon, "hourly": hourly, "timezone": "auto", "forecast_days": min(16, days_ahead + 2)}
+        if isinstance(args.get("elevation"), (int, float)):  # 산 정상 같은 지점은 그 고도로 기온을 보정한다(없으면 격자 평균 고도)
+            params["elevation"] = args["elevation"]
+        data = await get_json("https://api.open-meteo.com/v1/forecast", params)
         windows = PERIOD_WINDOWS[period]
         s = _summarize(data["hourly"], target, windows)
         if not s:
@@ -209,6 +203,20 @@ def build_registry(settings: Settings, transport: httpx.AsyncBaseTransport | Non
             "window_passed": window_end < datetime.now(tz).replace(tzinfo=None),
             "source": "https://open-meteo.com",
         }
+
+    async def geo_search(args: dict) -> dict:
+        """지명(산·전망대·마을 등)을 좌표로 바꾼다. 국내(KR) 결과만, 한국어 이름으로."""
+        name = str(args["name"]).strip()
+        if not 2 <= len(name) <= 40:
+            raise ValueError("name must be 2~40 chars")
+        data = await get_json("https://geocoding-api.open-meteo.com/v1/search",
+                              {"name": name, "count": 10, "language": "ko", "countryCode": "KR", "format": "json"})
+        results = [
+            {"name": r.get("name"), "admin1": r.get("admin1"), "admin2": r.get("admin2"), "kind": r.get("feature_code"),
+             "latitude": r["latitude"], "longitude": r["longitude"], "elevation": r.get("elevation")}
+            for r in (data.get("results") or []) if r.get("latitude") is not None and r.get("longitude") is not None
+        ]
+        return {"query": name, "results": results, "source": "https://open-meteo.com (GeoNames)"}
 
     def _summarize(h: dict, day: date, windows: list[tuple[int, int, int]]) -> dict | None:
         index = {t: i for i, t in enumerate(h["time"])}
@@ -278,10 +286,11 @@ def build_registry(settings: Settings, transport: httpx.AsyncBaseTransport | Non
             "weather.forecast",
             "구름량·강수확률·기온 예보. date/period/latitude/longitude를 주면 그 조건, 없으면 설정 위치의 앞으로 2~3일 밤 요약",
             "read",
-            {"date": "YYYY-MM-DD(선택)", "period": "새벽|아침|낮|저녁|밤(선택)", "latitude": "선택", "longitude": "선택"},
+            {"date": "YYYY-MM-DD(선택)", "period": "새벽|아침|낮|저녁|밤(선택)", "latitude": "선택", "longitude": "선택", "elevation": "고도 m(선택)"},
             weather,
         )
     )
+    reg.register(Tool("geo.search", "국내 지명(산·전망대·마을 등) → 좌표·행정구역·고도 검색", "read", {"name": "지명"}, geo_search, "search"))
     reg.register(
         Tool(
             "wiki.search",

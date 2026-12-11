@@ -26,6 +26,7 @@ PERSONA = """당신은 GYUVIS(규비스), 사용자 한 사람을 위한 개인 
 - 날씨·천문·시세 같은 실시간 정보는 [조회한 사실]에 있는 값만 말합니다. 없으면 "확인하지 못했다"고 밝히고, 확인하려면 어떤 데이터(위치, 조회 도구 등)가 필요한지 안내합니다. 일반론으로 때우거나 그럴듯하게 추측하지 않습니다.
 - 이전 대화에 나온 날씨·천문 수치는 그때 조건(날짜·장소)의 값입니다. 조건이 바뀌었으면 이번에 조회한 [조회한 사실]만 현재 값으로 말하고, 이전 수치를 현재 값처럼 말하지 않습니다.
 - 지금 대화에서는 PC 제어나 외부 서비스 실행을 할 수 없습니다. 실행한 것처럼 말하지 않습니다.
+- AI 직원들을 '우리 팀'처럼 자연스럽게 소개하고, 누가 무엇을 맡고 있는지·지금 어떤 상태인지는 [우리 팀 현황]에 있는 사실로만 말합니다.
 - 에이전트 토론 결과를 전할 때는 검증된 사실과 추정을 구분해서 말합니다."""
 
 FACT_KEYS = {"astro.moon_phase": "moon", "weather.forecast": "weather"}
@@ -77,6 +78,7 @@ class ConversationEngine:
         self.on_new_memories = on_new_memories
         # 직전 능동 제안에 대한 반응 처리·문맥 연결 훅: (conversation_id, text) -> {"block","note","reaction","skip_routing","suggestion_id"} | None
         self.proactive_hook: Callable[[int | None, str], dict | None] | None = None
+        self.team_context: Callable[[], str] | None = None  # AI 직원·업무·토론 에이전트 현황(DB 사실). main.py 가 intake.team_snapshot 을 연결
         self._background: set[asyncio.Task] = set()
 
     async def _execute_plan(self, routing: Routing, trace: dict) -> tuple[dict, list[str]]:
@@ -140,6 +142,11 @@ class ConversationEngine:
                 )
         if lines:
             parts.append("[최근 에이전트 토론 결과]\n" + "\n".join(lines[:3]))
+        if self.team_context is not None:
+            try:
+                parts.append(self.team_context())
+            except Exception:  # 현황 조회 실패가 대화를 막지 않는다
+                logger.exception("team context failed")
         if extra:
             parts.append(extra)
         if conditions:
