@@ -128,3 +128,31 @@ def test_scheduler_starts_due_debate_and_respects_toggle_and_budget(settings, pr
         from gyunexus.models import Debate
 
         assert s.query(Debate).one().trigger == "schedule"
+
+
+def test_proactive_keeps_running_when_autonomous_debates_are_off(settings, provider):
+    """자율 토론을 꺼도 능동 제안(출사 알림·재알림)은 계속 돌고, 토론만 시작되지 않는다."""
+    import asyncio
+    from datetime import timedelta
+
+    from gyunexus.main import build_services
+    from gyunexus.models import utcnow
+
+    settings.autonomous_enabled = False
+    svc = build_services(settings, provider)
+    svc.db.create_all()
+    svc.orchestrator.register_agents()
+    calls = []
+
+    async def fake_tick():
+        calls.append("proactive")
+
+    svc.proactive.tick = fake_tick
+
+    async def scenario():
+        svc.scheduler._started = svc.scheduler._last_attempt = utcnow() - timedelta(hours=4)  # 토론 주기도 이미 지난 상태
+        await svc.scheduler.tick()
+
+    asyncio.run(scenario())
+    assert calls == ["proactive"]
+    assert not svc.orchestrator.busy

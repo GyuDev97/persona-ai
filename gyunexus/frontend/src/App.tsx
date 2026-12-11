@@ -162,7 +162,7 @@ export default function App() {
           {page === "logs" && <Logs version={version} />}
         </main>
       </div>
-      <ConfirmDialog open={confirmAuto} title="자율 토론을 끌까요?" message="끄면 정해진 주기의 자동 토론이 멈춥니다. 수동 토론과 AI 직원의 정기 업무는 영향을 받지 않습니다." confirmLabel="끄기" onConfirm={toggleAuto} onCancel={() => setConfirmAuto(false)} />
+      <ConfirmDialog open={confirmAuto} title="자율 토론을 끌까요?" message="끄면 정해진 주기의 자동 토론이 멈춥니다. 수동 토론, AI 직원의 정기 업무, 능동 제안(출사 알림 등)은 영향을 받지 않습니다." confirmLabel="끄기" onConfirm={toggleAuto} onCancel={() => setConfirmAuto(false)} />
     </div>
   );
 }

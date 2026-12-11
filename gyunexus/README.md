@@ -30,7 +30,7 @@ backend/gyunexus/
   agents/           Agent Orchestrator    definitions.py(4 에이전트), orchestrator.py(토론)
   tools.py          Tool Registry         moon_phase, weather, wiki.search, notes.write
   policy.py         Policy & Approval     read 도구만 자동, 나머지는 사용자 승인
-  scheduler.py      정기 자율 토론 + 능동 제안 루프
+  scheduler.py      정기 자율 토론 + 능동 제안 루프(능동 제안은 자율 토론 on/off 와 별개로 동작)
   llm.py            LLMProvider(교체 가능) + Gateway(사용량·예산)
 frontend/           GyuNexus Dashboard (React + TS)
 ```

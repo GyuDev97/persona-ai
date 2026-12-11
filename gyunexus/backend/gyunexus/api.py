@@ -147,7 +147,7 @@ async def activity_heartbeat(request: Request):
     hb = v.context.heartbeat()
     if hb["returned"] and v.llm.configured:
         v.autonomy.emit_event_bg("dashboard_opened")  # 상시 자율 운영의 등록된 이벤트(전체 스위치와 트리거별 활성화는 발동 시 검사)
-    if hb["returned"] and v.llm.configured and v.scheduler.autonomous_enabled():
+    if hb["returned"] and v.llm.configured:  # 자율 토론 스위치와 무관(능동 제안 자체의 on/off 는 on_event 가 설정으로 검사)
         task = asyncio.create_task(v.proactive.on_event("dashboard_opened"))
         v.background.add(task)
         task.add_done_callback(v.background.discard)

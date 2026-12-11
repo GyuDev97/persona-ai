@@ -66,9 +66,10 @@ class Scheduler:
             await self.workflows.tick()
         if self.autonomy is not None:
             await self.autonomy.tick()
+        # 능동 제안(출사 알림·재알림·결과 전달)은 자율 토론 on/off 와 별개다. 켜고 끄는 것은 능동 제안 설정(prefs.enabled)이 정한다.
+        await self.proactive.tick()
         if not self.autonomous_enabled():
             return
-        await self.proactive.tick()
         if self.orchestrator.busy:
             return
         with self.db.session() as s:
