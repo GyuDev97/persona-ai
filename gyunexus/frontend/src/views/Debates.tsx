@@ -1,15 +1,16 @@
 import { useEffect, useState } from "react";
-import { useApi, type Claim, type Debate, type DebateDetail } from "../api";
+import { api, useApi, type Claim, type Debate, type DebateDetail } from "../api";
 import type { Nav } from "../App";
 import { Async, Collapse, EmptyState, fmtTime, MasterDetail, MODE_LABEL, PageHeader, StatusBadge } from "../components/ui";
 
-export const AGENT_NAMES: Record<string, string> = { research: "Research", idea: "Idea", developer: "Developer", critic: "Critic" };
+export const AGENT_NAMES: Record<string, string> = { research: "Research", idea: "Idea", developer: "Developer", critic: "Critic", user: "나" };
 const CLAIM_LABEL: Record<Claim["status"], string> = {
   verified: "검증됨", unverified: "미검증", interpretation: "해석", assumption: "추정", proposal: "제안", conflicted: "증거와 충돌", rebuttal: "반박", endorsed: "인정", opinion: "의견",
 };
 const CLAIM_TONE: Record<string, string> = { verified: "ok", endorsed: "ok", conflicted: "bad", rebuttal: "bad", unverified: "warn", assumption: "warn" };
 const STOP_LABEL: Record<string, string> = {
   consensus: "합의", needs_research: "추가 조사 필요", stagnation: "정체", max_rounds: "최대 라운드", token_budget: "토큰 예산", daily_budget: "일일 예산", llm_errors: "LLM 오류",
+  user_concluded: "내가 결론 요청", user_timeout: "의견 대기 시간 초과",
 };
 const DECISION: Record<string, string> = { adopt: "채택 권고", revise: "수정 후 재검토", reject: "채택하지 않음", defer: "보류" };
 
@@ -24,6 +25,14 @@ export default function Debates({ version, nav }: { version: number; nav: Nav })
   return (
     <div className="page-inner fill">
       <PageHeader title="토론" desc="에이전트들의 토론 목록입니다. 선택하면 결론부터 근거와 발언 기록까지 볼 수 있습니다." />
+      {(() => {
+        const waiting = list.data?.find((d) => d.status === "awaiting_user");
+        return waiting && waiting.id !== selected ? (
+          <div className="notice" style={{ marginBottom: 12, cursor: "pointer" }} onClick={() => setSelected(waiting.id)}>
+            토론 #{waiting.id} “{waiting.title}”이(가) 내 의견을 기다리고 있습니다 — 열기
+          </div>
+        ) : null;
+      })()}
       <Async q={list}>
         {(rows) => rows.length === 0 ? <div className="card"><EmptyState title="아직 토론이 없습니다" desc="상단의 ‘지금 토론’을 누르거나 에이전트 화면에서 주제를 직접 던져 보세요." /></div> : (
           <MasterDetail hasDetail={selected !== null}
@@ -38,6 +47,42 @@ export default function Debates({ version, nav }: { version: number; nav: Nav })
             detail={selected !== null ? <DebateView id={selected} version={version} nav={nav} onBack={() => setSelected(null)} /> : null} />
         )}
       </Async>
+    </div>
+  );
+}
+
+/** 라운드 사이에 멈춘 토론에 내 의견을 넣는다. 결론을 낼 시점은 에이전트도 판단하므로 무한히 이어지지 않는다. */
+function UserTurn({ debate, onSent }: { debate: DebateDetail; onSent: () => void }) {
+  const [text, setText] = useState("");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+  const send = async (action: "continue" | "conclude") => {
+    setBusy(true);
+    try {
+      await api(`/debates/${debate.id}/input`, { method: "POST", json: { message: text.trim(), action } });
+      setText("");
+      setError(null);
+      onSent();
+    } catch (e) {
+      setError((e as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  };
+  const last = debate.rounds_done;
+  return (
+    <div className="card" style={{ borderColor: "var(--warn-line)" }}>
+      <div className="card-title"><h3>라운드 {last} 종료 — 내 차례</h3><span className="badge plain">최대 {debate.max_rounds}라운드</span></div>
+      <p className="small muted">의견·조건·방향을 적으면 다음 라운드에서 모든 에이전트가 반영합니다. 에이전트가 합의하거나 더 나올 게 없다고 판단하면 스스로 결론을 냅니다.</p>
+      <textarea rows={3} maxLength={2000} value={text} onChange={(e) => setText(e.target.value)} disabled={busy} aria-label="토론에 넣을 내 의견"
+        placeholder="예: 장비는 이미 있으니 장소와 시간대에 집중해 줘 / 2번 아이디어는 비용 때문에 빼자"
+        onKeyDown={(e) => { if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && text.trim()) { e.preventDefault(); void send("continue"); } }} />
+      <div className="row wrap" style={{ marginTop: 8 }}>
+        <button onClick={() => send("continue")} disabled={busy || !text.trim()}>의견 보내고 계속</button>
+        <button className="secondary" onClick={() => send("continue")} disabled={busy}>의견 없이 계속</button>
+        <button className="secondary" onClick={() => send("conclude")} disabled={busy}>{text.trim() ? "의견 반영해 결론" : "여기서 결론"}</button>
+      </div>
+      {error && <div className="notice bad" style={{ marginTop: 8 }}>{error}</div>}
     </div>
   );
 }
@@ -65,10 +110,12 @@ function DebateView({ id, version, nav, onBack }: { id: number; version: number;
         {d.error && <div className="notice bad" style={{ marginTop: 8 }}>{d.error}</div>}
       </div>
 
+      {d.status === "awaiting_user" && <UserTurn debate={d} onSent={q.reload} />}
+
       {/* 1. 최종 결론 */}
       <div className="card conclusion">
         <div className="card-title"><h3>최종 결론</h3>{r && <div className="row"><span className="badge plain info">{DECISION[r.decision] ?? r.decision}</span><span className="badge plain">중요도 {d.importance}</span></div>}</div>
-        {r ? <p style={{ whiteSpace: "pre-wrap" }}>{r.summary}</p> : <div className="muted">{d.status === "running" ? "토론 진행 중입니다. 결론은 종합 단계가 끝나면 표시됩니다." : "저장된 결론이 없습니다."}</div>}
+        {r ? <p style={{ whiteSpace: "pre-wrap" }}>{r.summary}</p> : <div className="muted">{d.status === "running" ? "토론 진행 중입니다. 결론은 종합 단계가 끝나면 표시됩니다." : d.status === "awaiting_user" ? "내 의견을 기다리는 중입니다. 아래 발언 기록을 보고 위에서 의견을 남기세요." : "저장된 결론이 없습니다."}</div>}
         {r && r.open_questions.length > 0 && <><h4>열린 질문</h4><ul>{r.open_questions.map((c, i) => <li key={i}>{c}</li>)}</ul></>}
       </div>
 
@@ -108,7 +155,7 @@ function DebateView({ id, version, nav, onBack }: { id: number; version: number;
       )}
 
       {/* 5. 에이전트별 발언 기록 */}
-      <Collapse title="에이전트 발언 기록" aside={`${d.messages.length}건`}>
+      <Collapse title="에이전트 발언 기록" aside={`${d.messages.length}건`} open={d.status === "running" || d.status === "awaiting_user" ? true : undefined}>
         {d.messages.map((m) => (
           <div key={m.id} className={`turn ${m.agent_id}`}>
             <div className="small muted">R{m.round} · {AGENT_NAMES[m.agent_id] ?? m.agent_id}</div>

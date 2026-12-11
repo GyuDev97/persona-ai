@@ -149,7 +149,7 @@ export default function App() {
           {notice && <div className="notice bad" onClick={() => setNotice(null)} style={{ marginBottom: 12 }}>{notice}</div>}
           {page === "dashboard" && <Dashboard version={version} nav={nav} health={h} />}
           {page === "chat" && <Chat version={version} nav={nav} llmConfigured={h?.llm_configured ?? true} />}
-          {page === "agents" && <Agents version={version} />}
+          {page === "agents" && <Agents version={version} nav={nav} />}
           {page === "workers" && <Workers version={version} nav={nav} />}
           {page === "projects" && <Projects version={version} nav={nav} />}
           {page === "workflows" && <Workflows version={version} nav={nav} />}

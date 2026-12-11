@@ -1,23 +1,26 @@
 import { useMemo, useState } from "react";
 import { api, useApi, type Agent, type Log, type Topic } from "../api";
+import type { Nav } from "../App";
 import { Async, Collapse, EmptyState, eventLabel, actorLabel, fmtAgo, Icon, MODE_LABEL, PageHeader, SectionCard, StatusBadge } from "../components/ui";
 
 const AGENT_ICON: Record<string, string> = { research: "search", idea: "ideas", developer: "agents", critic: "approvals" };
 
-export default function Agents({ version }: { version: number }) {
+export default function Agents({ version, nav }: { version: number; nav: Nav }) {
   const agents = useApi<Agent[]>("/agents", version);
   const topics = useApi<Topic[]>("/topics", version);
   const logs = useApi<Log[]>("/logs?limit=200", version);
   const [title, setTitle] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
+  const [interactive, setInteractive] = useState(true);
 
   const submit = async () => {
     setBusy(true);
     try {
-      await api("/debates/run", { method: "POST", json: { topic: title.trim() } });
+      await api("/debates/run", { method: "POST", json: { topic: title.trim(), interactive } });
       setTitle("");
       setError(null);
+      if (interactive) nav.go("debates"); // 라운드가 끝나면 토론 화면에서 의견을 받는다
     } catch (e) {
       setError((e as Error).message);
     } finally {
@@ -62,6 +65,10 @@ export default function Agents({ version }: { version: number }) {
           <input className="grow" value={title} onChange={(e) => setTitle(e.target.value)} placeholder="에이전트들이 토론할 주제 (3자 이상)" aria-label="토론 주제" />
           <button disabled={title.trim().length < 3 || busy}>토론 시작</button>
         </form>
+        <label className="row small" style={{ marginTop: 6, gap: 6 }}>
+          <input type="checkbox" checked={interactive} onChange={(e) => setInteractive(e.target.checked)} />
+          나도 참여 — 라운드마다 멈춰 내 의견을 받고, 에이전트가 결론 낼 때가 되면 스스로 마무리합니다
+        </label>
         <div className="small muted" style={{ marginTop: 6 }}>비워 두고 상단의 ‘지금 토론’을 누르면 주제를 자동으로 발굴합니다.</div>
         {error && <div className="notice bad" style={{ marginTop: 8 }}>{error}</div>}
       </SectionCard>

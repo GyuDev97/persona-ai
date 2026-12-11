@@ -105,6 +105,7 @@ def create_app(
     async def lifespan(app: FastAPI):
         svc.db.create_all()
         svc.orchestrator.register_agents()
+        svc.orchestrator.recover()  # 진행 중(의견 대기 포함)이던 토론은 이어갈 수 없으므로 실패로 정리
         svc.workers.recover()  # 이전 실행이 중단된 채 남은 업무 실행을 정리(자동 재실행하지 않음)
         svc.workflows.recover()  # 실행 중이던 워크플로의 단계 상태를 실행 기록에 맞춰 복구
         svc.autonomy.recover()  # 시작 도중 끊긴 자율 발동 정리(같은 발동을 다시 실행하지 않는다)

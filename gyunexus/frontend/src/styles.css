@@ -236,7 +236,7 @@ details.collapse[open] > summary::after { content: "▴"; } details.collapse > .
 .log-row:hover { background: var(--panel2); }
 .log-row.error { border-left-color: var(--bad); background: var(--bad-bg); } .log-row.warn { border-left-color: #e69a00; background: #fffaf0; }
 .log-time { font: 12px var(--mono); color: var(--muted); }
-.turn { border-left: 3px solid var(--line2); padding: 4px 12px; margin: 10px 0; } .turn.research { border-color: var(--cyan); } .turn.idea { border-color: var(--mint); } .turn.developer { border-color: var(--violet); } .turn.critic { border-color: var(--bad); }
+.turn { border-left: 3px solid var(--line2); padding: 4px 12px; margin: 10px 0; } .turn.research { border-color: var(--cyan); } .turn.idea { border-color: var(--mint); } .turn.developer { border-color: var(--violet); } .turn.critic { border-color: var(--bad); } .turn.user { border-color: var(--warn); background: var(--warn-bg); }
 .claim { font-size: 12px; margin: 3px 0 0 6px; color: var(--muted); }
 .checks { width: 100%; border-collapse: collapse; font-size: 12px; } .checks td { padding: 4px 8px; border-bottom: 1px solid var(--line); vertical-align: top; }
 .conclusion { border-left: 4px solid var(--accent); }

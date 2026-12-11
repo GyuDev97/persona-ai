@@ -130,6 +130,77 @@ def test_scheduler_starts_due_debate_and_respects_toggle_and_budget(settings, pr
         assert s.query(Debate).one().trigger == "schedule"
 
 
+SKY_TOPIC = "이번 주말 은하수 촬영 계획을 돕는 기능은 무엇이어야 할까?"
+
+
+def _debate(client):
+    return client.get("/api/debates").json()[0]
+
+
+def _start_interactive(client):
+    r = client.post("/api/debates/run", json={"topic": SKY_TOPIC, "interactive": True})
+    assert r.status_code == 202 and r.json()["interactive"] is True
+    return wait_for(lambda: (d := client.get("/api/debates").json()) and d[0]["status"] == "awaiting_user" and d[0], 10)
+
+
+def test_interactive_debate_pauses_each_round_and_agents_use_my_opinion(client, provider):
+    d = _start_interactive(client)
+    assert d["rounds_done"] == 1 and d["max_rounds"] == 5
+    detail = client.get(f"/api/debates/{d['id']}").json()
+    assert detail["plan"]["interactive"] is True and {m["agent_id"] for m in detail["messages"]} >= {"research", "critic"}
+    turns_before = len(provider.calls)
+
+    opinion = "장비는 이미 있으니 장소와 시간대에 집중해 줘"
+    assert client.post(f"/api/debates/{d['id']}/input", json={"message": opinion}).status_code == 200
+    done = wait_for(lambda: _debate(client)["status"] == "completed" and _debate(client), 10)
+
+    assert done["stop_reason"] == "consensus" and done["rounds_done"] == 2  # 무한히 묻지 않고 에이전트가 합의하면 스스로 결론
+    assert done["delivered_at"]  # 직접 참여한 토론은 GYUVIS가 다시 알리지 않는다
+    msgs = client.get(f"/api/debates/{d['id']}").json()["messages"]
+    mine = [m for m in msgs if m["agent_id"] == "user"]
+    assert len(mine) == 1 and mine[0]["content"] == opinion and mine[0]["round"] == 1
+    later = [msgs_ for p, msgs_ in provider.prompts[turns_before:] if p.startswith("debate_turn:") or p == "debate_synthesis"]
+    assert later and all("[사용자 의견]" in m[-1]["content"] and opinion in m[-1]["content"] for m in later)
+
+
+def test_interactive_debate_concludes_when_i_ask(client, provider):
+    d = _start_interactive(client)
+    assert client.post(f"/api/debates/{d['id']}/input", json={"message": "비용이 드는 방법은 빼고 정리해 줘", "action": "conclude"}).status_code == 200
+    done = wait_for(lambda: _debate(client)["status"] == "completed" and _debate(client), 10)
+    assert done["stop_reason"] == "user_concluded" and done["rounds_done"] == 1
+    synth = [m for p, m in provider.prompts if p == "debate_synthesis"]
+    assert synth and "비용이 드는 방법은 빼고" in synth[-1][-1]["content"]
+    assert client.post(f"/api/debates/{d['id']}/input", json={"message": "늦은 의견"}).status_code == 409  # 끝난 토론에는 넣을 수 없다
+
+
+def test_interactive_debate_does_not_wait_forever(client):
+    client.app_state.settings.debate_user_wait_seconds = 0
+    client.post("/api/debates/run", json={"topic": SKY_TOPIC, "interactive": True})
+    done = wait_for(lambda: _debate(client)["status"] == "completed" and _debate(client), 10)
+    assert done["stop_reason"] == "user_timeout"
+
+
+def test_non_interactive_debate_is_unchanged_and_rejects_input(client):
+    done = run_and_wait(client, SKY_TOPIC)
+    assert done["max_rounds"] == 3 and not done["delivered_at"]
+    assert client.post(f"/api/debates/{done['id']}/input", json={"message": "x"}).status_code == 409
+    assert client.post("/api/debates/9999/input", json={"message": "x"}).status_code == 404
+
+
+def test_restart_marks_unfinished_debates_failed(client):
+    from gyunexus.models import Debate, Topic
+
+    svc = client.app_state
+    with svc.db.session() as s:
+        t = Topic(title="중단된 주제", source="manual", status="running")
+        s.add(t)
+        s.flush()
+        s.add(Debate(topic_id=t.id, title="중단된 주제", trigger="manual", status="awaiting_user"))
+    assert svc.orchestrator.recover() == 1
+    d = _debate(client)
+    assert d["status"] == "failed" and "재시작" in d["error"]
+
+
 def test_proactive_keeps_running_when_autonomous_debates_are_off(settings, provider):
     """자율 토론을 꺼도 능동 제안(출사 알림·재알림)은 계속 돌고, 토론만 시작되지 않는다."""
     import asyncio

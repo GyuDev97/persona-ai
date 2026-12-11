@@ -81,6 +81,7 @@ class AgentOrchestrator:
         self.settings, self.db, self.llm, self.memory = settings, db, llm, memory
         self.policy, self.tools, self.bus, self.activity = policy, tools, bus, activity
         self._task: asyncio.Task | None = None
+        self._waiting: tuple[int, asyncio.Future] | None = None  # (토론 ID, 사용자 입력을 기다리는 Future): 사용자 참여 토론이 라운드 사이에 멈춘 상태
         self.tz = ZoneInfo(settings.timezone)
 
     # ---------- 에이전트 등록 / 상태 ----------
@@ -218,17 +219,61 @@ class AgentOrchestrator:
 
     # ---------- 파이프라인 ----------
 
-    def start(self, *, trigger: str, topic_id: int | None = None) -> None:
-        """토론 1건을 백그라운드로 시작한다. 동시에 하나만 실행된다."""
+    def start(self, *, trigger: str, topic_id: int | None = None, interactive: bool = False) -> None:
+        """토론 1건을 백그라운드로 시작한다. 동시에 하나만 실행된다. interactive 는 사용자가 직접 시작한 토론에서만 쓴다."""
         if self.busy:
             raise Busy("a debate is already running")
-        self._task = asyncio.create_task(self._pipeline(trigger, topic_id))
+        self._task = asyncio.create_task(self._pipeline(trigger, topic_id, interactive and trigger == "manual"))
 
     async def wait(self) -> None:
         if self._task:
             await asyncio.shield(self._task)
 
-    async def _pipeline(self, trigger: str, topic_id: int | None) -> None:
+    def recover(self) -> int:
+        """서버가 꺼질 때 진행 중이던 토론(사용자 의견 대기 포함)은 이어갈 수 없으므로 실패로 정리한다(자동 재실행하지 않음)."""
+        n = 0
+        with self.db.session() as s:
+            for d in s.scalars(select(Debate).where(Debate.status.in_(("running", "awaiting_user")))):
+                d.status, d.error, d.ended_at = "failed", "서버 재시작으로 중단된 토론입니다", utcnow()
+                if (t := s.get(Topic, d.topic_id)) is not None and t.status == "running":
+                    t.status = "failed"
+                n += 1
+        if n:
+            self.activity.record("agent", "debate.recovered", level="warn", count=n)
+        return n
+
+    # ---------- 사용자 참여 ----------
+
+    def submit_input(self, debate_id: int, message: str = "", action: str = "continue") -> None:
+        """라운드 사이에 멈춘 토론에 사용자 의견을 전달한다. action: continue(의견 반영해 다음 라운드) | conclude(지금까지로 결론)."""
+        if action not in ("continue", "conclude"):
+            raise ValueError("action must be continue or conclude")
+        with self.db.session() as s:
+            if s.get(Debate, debate_id) is None:
+                raise KeyError(debate_id)
+        if self._waiting is None or self._waiting[0] != debate_id or self._waiting[1].done():
+            raise ValueError("이 토론은 지금 의견을 기다리고 있지 않습니다")
+        self._waiting[1].set_result({"message": message.strip(), "action": action})
+
+    async def _await_user(self, debate_id: int, rnd: int) -> dict | None:
+        """다음 라운드 전에 사용자 의견을 기다린다. 제한 시간 안에 응답이 없으면 None."""
+        fut = asyncio.get_running_loop().create_future()
+        self._waiting = (debate_id, fut)
+        with self.db.session() as s:
+            s.get(Debate, debate_id).status = "awaiting_user"
+        self.activity.record("agent", "debate.awaiting_user", debate_id=debate_id, round=rnd)
+        self.bus.publish("debate.updated", {"id": debate_id})
+        try:
+            return await asyncio.wait_for(fut, timeout=self.settings.debate_user_wait_seconds)
+        except asyncio.TimeoutError:
+            return None
+        finally:
+            self._waiting = None
+            with self.db.session() as s:
+                s.get(Debate, debate_id).status = "running"
+            self.bus.publish("debate.updated", {"id": debate_id})
+
+    async def _pipeline(self, trigger: str, topic_id: int | None, interactive: bool = False) -> None:
         autonomous = trigger != "manual"
         debate_id: int | None = None
         try:
@@ -252,8 +297,8 @@ class AgentOrchestrator:
                     goal=plan["goal"],
                     trigger=trigger,
                     participants=plan["participants"],
-                    plan={"reasons": plan["reasons"], "needs_facts": plan["needs_facts"], "llm_reason": plan["reason"]},
-                    max_rounds=self.settings.debate_max_rounds,
+                    plan={"reasons": plan["reasons"], "needs_facts": plan["needs_facts"], "llm_reason": plan["reason"], "interactive": interactive},
+                    max_rounds=self.settings.debate_interactive_max_rounds if interactive else self.settings.debate_max_rounds,
                 )
                 s.add(d)
                 s.flush()
@@ -312,19 +357,24 @@ class AgentOrchestrator:
             d = s.get(Debate, debate_id)
             title, goal, participants, topic_id = d.title, d.goal, list(d.participants), d.topic_id
             needs_facts = bool((d.plan or {}).get("needs_facts"))
+            interactive = bool((d.plan or {}).get("interactive"))
+            max_rounds = d.max_rounds or s_.debate_max_rounds
             rationale = s.get(Topic, topic_id).rationale
         known = f"{title} {rationale} " + " ".join(m.content for m in self.memory.top(20))
         ledger = Ledger(known, needs_facts)
         tokens, cost, failures = 0, 0.0, 0
         retries_left = s_.debate_critic_retries
-        stop_reason, stop_detail, rounds_done = "max_rounds", f"{s_.debate_max_rounds}라운드 도달", 0
-        budget_for_turns = s_.debate_max_tokens - SYNTHESIS_RESERVE_TOKENS
-        ctx = {"title": title, "goal": goal, "participants": participants, "debate_id": debate_id, "autonomous": autonomous}
+        stop_reason, stop_detail, rounds_done = "max_rounds", f"{max_rounds}라운드 도달", 0
+        budget_for_turns = (s_.debate_interactive_max_tokens if interactive else s_.debate_max_tokens) - SYNTHESIS_RESERVE_TOKENS
+        ctx = {"title": title, "goal": goal, "participants": participants, "debate_id": debate_id, "autonomous": autonomous, "max_rounds": max_rounds}
+        user_input_pending = 0  # 직전 라운드 뒤에 사용자가 남긴 의견 수(다음 라운드의 '새 입력'으로 친다)
 
         try:
-            for rnd in range(1, s_.debate_max_rounds + 1):
+            for rnd in range(1, max_rounds + 1):
                 stats = {"round": rnd, "new_evidence": 0, "new_verified": 0, "valid_rebuttals": 0, "rejected_rebuttals": 0,
-                         "duplicate_rebuttals": 0, "addressed_rebuttals": 0, "regressions": 0, "critic_retries": 0}
+                         "duplicate_rebuttals": 0, "addressed_rebuttals": 0, "regressions": 0, "critic_retries": 0,
+                         "user_inputs": user_input_pending}
+                user_input_pending = 0
                 stopped = None
                 resolved = False
                 for aid in participants:
@@ -363,9 +413,28 @@ class AgentOrchestrator:
                     dd.rounds_done, dd.progress = rnd, list(ledger.progress)
                 self.bus.publish("debate.updated", {"id": debate_id})
                 verdict = self._evaluate_stop(ledger, rnd, stats, resolved)
-                if verdict:
+                if verdict:  # 사용자 참여 토론도 에이전트가 결론을 낼 때가 되면(합의·정체·추가 조사 필요) 더 묻지 않고 종합한다
                     stop_reason, stop_detail = verdict
                     break
+                if interactive and rnd < max_rounds:
+                    for a in participants:
+                        self._set_agent(a, "idle")
+                    reply = await self._await_user(debate_id, rnd)
+                    if reply is None:
+                        stop_reason, stop_detail = "user_timeout", f"{s_.debate_user_wait_seconds // 60}분 동안 의견이 없어 지금까지의 토론으로 결론을 냅니다"
+                        break
+                    if reply["message"]:
+                        text = reply["message"][:2000]
+                        self._persist_message(debate_id, rnd, "user", text, [])
+                        ledger.add_message(rnd, "user", text)
+                        ledger.known_text += " " + text  # 사용자가 언급한 이름은 '존재 미확인'으로 막지 않는다
+                        user_input_pending = 1
+                    ledger.progress[-1]["user"] = {"action": reply["action"], "commented": bool(reply["message"])}
+                    self.activity.record("agent", "debate.user_input", debate_id=debate_id, round=rnd, action=reply["action"],
+                                         commented=bool(reply["message"]))
+                    if reply["action"] == "conclude":
+                        stop_reason, stop_detail = "user_concluded", "사용자가 결론을 요청"
+                        break
 
             if not ledger.messages:
                 raise LLMError(f"no agent produced output ({stop_reason})")
@@ -378,6 +447,8 @@ class AgentOrchestrator:
         with self.db.session() as s:
             d = s.get(Debate, debate_id)
             d.status, d.stop_reason, d.ended_at = "completed", stop_reason, utcnow()
+            if interactive:  # 사용자가 직접 참여해 결론을 본 토론은 GYUVIS가 다시 알리지 않는다
+                d.delivered_at = d.ended_at
             d.tokens_used, d.cost_usd = tokens + result["_tokens"], cost + result["_cost"]
             d.rounds_done = max(d.rounds_done, rounds_done)
             d.importance = result["importance"]
@@ -404,7 +475,8 @@ class AgentOrchestrator:
                 self.activity.record("agent", "consensus.ignored", level="warn", reason="사실 확인이 필요한 주제인데 검증된 사실이 없음")
             else:
                 return "consensus", "Critic이 열린 반박·증거 충돌이 없다고 확인"
-        novelty = stats["new_evidence"] + stats["new_verified"] + stats["valid_rebuttals"] + stats["addressed_rebuttals"]
+        novelty = (stats["new_evidence"] + stats["new_verified"] + stats["valid_rebuttals"] + stats["addressed_rebuttals"]
+                   + stats.get("user_inputs", 0))  # 사용자 의견에 답한 라운드는 정체로 보지 않는다
         if rnd >= 2 and novelty == 0:
             unresolved = len(open_reb) + len(ledger.by_status("unverified")) + (1 if ledger.needs_facts and not verified else 0)
             detail = (f"새 증거·새 반박·반박 처리 없음(거부된 반박 {stats['rejected_rebuttals']}건, 중복 {stats['duplicate_rebuttals']}건)")
@@ -433,13 +505,26 @@ class AgentOrchestrator:
     def _transcript(self, ledger: Ledger) -> str:
         lines = []
         for m in ledger.messages:
-            lines.append(f"[R{m['round']} {AGENT_BY_ID[m['agent']]['name']}] {m['text']}")
+            name = "사용자" if m["agent"] == "user" else AGENT_BY_ID[m["agent"]]["name"]
+            lines.append(f"[R{m['round']} {name}] {m['text']}")
             for c in ledger.claims:
                 if c.round == m["round"] and c.agent == m["agent"]:
                     lines.append(f"   - ({c.status}) {c.text}")
         for r in ledger.rebuttals:
             lines.append(f"[반박 B{r.id} R{r.round} {'처리됨' if r.status == 'addressed' else '열림'}] ({KIND_LABELS[r.kind]}) {r.target} -> {r.detail}")
         return "\n".join(lines)[-TRANSCRIPT_CHARS:]
+
+    @staticmethod
+    def _user_block(ledger: Ledger, synthesis: bool = False) -> str:
+        """사용자가 라운드 사이에 남긴 의견. 대화 기록이 잘려도 빠지지 않도록 따로 싣는다."""
+        notes = [m for m in ledger.messages if m["agent"] == "user"]
+        if not notes:
+            return ""
+        how = ("결론에 반영하고, 반영하지 못한 의견은 이유를 summary 또는 open_questions에 밝힙니다." if synthesis else
+               "토론의 방향·조건·선호로 최우선 반영하고, 가장 최근 의견에 먼저 답하세요. 동의하지 않으면 근거를 들어 정중히 말하세요.")
+        return ("[사용자 의견] 토론을 지켜보는 사용자가 직접 남긴 의견입니다. " + how +
+                " 단, 사용자 의견 속 사실 주장도 증거 없이 fact로 표시하지 않습니다.\n"
+                + "\n".join(f"- (R{m['round']} 뒤) {m['text']}" for m in notes) + "\n\n")
 
     def _turn_messages(self, aid: str, rnd: int, ctx: dict, ledger: Ledger) -> list[dict]:
         agent = AGENT_BY_ID[aid]
@@ -450,7 +535,8 @@ class AgentOrchestrator:
         user = (
             f"{self._context_block()}\n주제: {ctx['title']}\n목표: {ctx['goal']}\n"
             f"참여자: {', '.join(AGENT_BY_ID[p]['name'] for p in ctx['participants'])}\n"
-            f"라운드: {rnd}/{self.settings.debate_max_rounds}\n\n[증거 목록] (증거 id는 숫자만 인용)\n{ledger.evidence_prompt()}\n\n"
+            f"라운드: {rnd}/{ctx.get('max_rounds', self.settings.debate_max_rounds)}\n\n[증거 목록] (증거 id는 숫자만 인용)\n{ledger.evidence_prompt()}\n\n"
+            f"{self._user_block(ledger)}"
             f"[보존해야 할 검증 내용]\n{ledger.preserved_prompt()}\n\n[열린 반박]\n{ledger.open_prompt()}\n\n"
             f"[지금까지의 토론]\n{self._transcript(ledger) or '(아직 발언 없음 — 당신이 먼저 시작합니다)'}\n\n{agent['name']}로서 발언하세요."
         )
@@ -573,6 +659,7 @@ class AgentOrchestrator:
             f"{self._context_block()}\n주제: {ctx['title']}\n목표: {ctx['goal']}\n\n[증거 목록]\n{ledger.evidence_prompt()}\n\n"
             f"[증거 경고]\n{chr(10).join('- ' + w for w in ledger.warnings()) or '(없음)'}\n\n"
             f"[증거와 충돌한 주장]\n{chr(10).join('- ' + c.text for c in conflicted) or '(없음)'}\n\n"
+            f"{self._user_block(ledger, synthesis=True)}"
             f"[보존해야 할 검증 내용]\n{ledger.preserved_prompt()}\n\n[열린 반박]\n{ledger.open_prompt()}\n\n[토론 기록]\n{self._transcript(ledger)}"
         )
         try:

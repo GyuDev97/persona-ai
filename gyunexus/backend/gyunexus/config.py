@@ -39,6 +39,10 @@ class Settings(BaseSettings):
     debate_max_rounds: int = 3
     debate_max_tokens: int = 24000  # 토론 1건당 상한(종합 단계 예비분 포함)
     debate_critic_retries: int = 2  # 토론 1건당 거부된 Critic 반박을 다시 쓰게 하는 최대 횟수(발언당 1회)
+    # 사용자 참여 토론: 라운드마다 멈춰 사용자 의견을 받는다. 무한히 이어지지 않도록 라운드·토큰 상한과 응답 대기 시간이 있다
+    debate_interactive_max_rounds: int = 5
+    debate_interactive_max_tokens: int = 40000
+    debate_user_wait_seconds: int = 1200  # 이 시간 안에 의견이 없으면 지금까지의 토론으로 결론을 낸다
     scheduler_tick_seconds: int = 30
 
     # 능동 제안 엔진

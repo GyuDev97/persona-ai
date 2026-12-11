@@ -47,6 +47,12 @@ class MemoryIn(BaseModel):
 
 class RunIn(BaseModel):
     topic: str | None = Field(None, min_length=3, max_length=300)
+    interactive: bool = False  # true 면 라운드마다 멈춰 사용자 의견을 받는다
+
+
+class DebateInputIn(BaseModel):
+    message: str = Field("", max_length=2000)
+    action: str = Field("continue", pattern="^(continue|conclude)$")  # continue: 의견을 반영해 다음 라운드 / conclude: 지금까지로 결론
 
 
 class SettingsIn(BaseModel):
@@ -242,12 +248,24 @@ async def run_debate(body: RunIn, request: Request):
         raise HTTPException(409, "a debate is already running")
     try:
         topic_id = v.orchestrator.enqueue_topic(body.topic, source="manual") if body.topic else None
-        v.orchestrator.start(trigger="manual", topic_id=topic_id)
+        v.orchestrator.start(trigger="manual", topic_id=topic_id, interactive=body.interactive)
     except DuplicateTopic as e:
         raise HTTPException(409, str(e))
     except Busy as e:
         raise HTTPException(409, str(e))
-    return {"started": True, "topic_id": topic_id}
+    return {"started": True, "topic_id": topic_id, "interactive": body.interactive}
+
+
+@router.post("/debates/{debate_id}/input")
+async def debate_input(debate_id: int, body: DebateInputIn, request: Request):
+    """사용자 참여 토론이 라운드 사이에 멈춰 있을 때 의견을 보내거나(continue) 지금까지로 결론을 내게 한다(conclude)."""
+    try:
+        svc(request).orchestrator.submit_input(debate_id, body.message, body.action)
+    except KeyError:
+        raise HTTPException(404, "debate not found")
+    except ValueError as e:
+        raise HTTPException(409, str(e))
+    return {"ok": True}
 
 
 @router.get("/debates")
